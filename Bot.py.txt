@@ -1,0 +1,569 @@
+# Bot.py  
+  
+# Casino Bot - Полная версия с админ-панелью  
+import asyncio  
+import logging  
+import os  
+import sys  
+import random  
+import sqlite3  
+import uuid  
+import re  
+import time  
+import aiohttp  
+from aiogram import Bot, Dispatcher, F  
+from aiogram.types import Message, InlineKeyboardMarkup, InlineKeyboardButton, CallbackQuery  
+from aiogram.filters import Command  
+from aiogram.fsm.context import FSMContext  
+from aiogram.fsm.state import State, StatesGroup  
+from aiogram.fsm.storage.memory import MemoryStorage  
+  
+# --- ЛОГИРОВАНИЕ ---  
+logging.basicConfig(level=logging.INFO)  
+  
+# --- КОНФИГУРАЦИЯ ---  
+TELEGRAM_TOKEN = os.getenv("BOT_TOKEN", "8359124764:AAHVUZIeNbE4FD9srKJG3aHba1jpHQn_re8")  
+ADMIN_ID = 7367515018  
+  
+# Crypto Bot  
+CRYPTO_BOT_TOKEN = "314124:AAF3YmT8yopNt3Xr8Yb4vMJdFvJJsJyn1C8"  
+CRYPTO_BOT_API = "https://pay.crypt.bot/api"  
+  
+USDT_RATE = 90.0  
+  
+# Хранилища  
+WITHDRAW_REQUESTS = {}  
+DEPOSIT_REQUESTS = {}  
+CRYPTO_INVOICES = {}  
+LAST_ACTION = {}  
+  
+# --- БАЗА ДАННЫХ ---  
+def init_db():  
+    conn = sqlite3.connect("casino.db")  
+    cursor = conn.cursor()  
+      
+    cursor.execute("""CREATE TABLE IF NOT EXISTS users (  
+        user_id INTEGER PRIMARY KEY, balance REAL DEFAULT 0.0, turnover REAL DEFAULT 0.0,  
+        wins INTEGER DEFAULT 0, referrer_id INTEGER DEFAULT 0, ref_count INTEGER DEFAULT 0,  
+        bonus_balance REAL DEFAULT 0.0, required_turnover REAL DEFAULT 0.0)""")  
+      
+    cursor.execute("""CREATE TABLE IF NOT EXISTS system_settings (  
+        key TEXT PRIMARY KEY, value REAL DEFAULT 0.0)""")  
+    cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('jackpot', 100.0)")  
+    cursor.execute("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('usdt_rate', 90.0)")  
+      
+    cursor.execute("""CREATE TABLE IF NOT EXISTS promocodes (  
+        code TEXT PRIMARY KEY, reward REAL DEFAULT 0.0, max_uses INTEGER DEFAULT 999999,  
+        current_uses INTEGER DEFAULT 0)""")  
+      
+    cursor.execute("""CREATE TABLE IF NOT EXISTS user_promocodes (  
+        user_id INTEGER, code TEXT, PRIMARY KEY (user_id, code))""")  
+      
+    cursor.execute("""CREATE TABLE IF NOT EXISTS crypto_payments (  
+        invoice_id INTEGER PRIMARY KEY, user_id INTEGER, amount REAL,  
+        currency TEXT, status TEXT DEFAULT 'pending', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")  
+      
+    cursor.execute("INSERT OR IGNORE INTO promocodes (code, reward) VALUES ('Чикенбургер', 5.0)")  
+      
+    conn.commit()  
+    conn.close()  
+  
+def get_jackpot():  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT value FROM system_settings WHERE key = 'jackpot'")  
+    row = cursor.fetchone(); conn.close()  
+    return row[0] if row else 100.0  
+  
+def update_jackpot(amount):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE system_settings SET value = value + ? WHERE key = 'jackpot'", (amount,))  
+    conn.commit(); conn.close()  
+  
+def set_jackpot(value):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE system_settings SET value = ? WHERE key = 'jackpot'", (value,))  
+    conn.commit(); conn.close()  
+  
+def get_usdt_rate():  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT value FROM system_settings WHERE key = 'usdt_rate'")  
+    row = cursor.fetchone(); conn.close()  
+    return row[0] if row else 90.0  
+  
+def set_usdt_rate(rate):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE system_settings SET value = ? WHERE key = 'usdt_rate'", (rate,))  
+    conn.commit(); conn.close()  
+  
+def get_user(user_id):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT balance, turnover, wins, referrer_id, ref_count, bonus_balance, required_turnover FROM users WHERE user_id = ?", (user_id,))  
+    row = cursor.fetchone()  
+    if not row:  
+        cursor.execute("INSERT INTO users (user_id) VALUES (?)", (user_id,))  
+        conn.commit()  
+        row = (0.0, 0.0, 0, 0, 0, 0.0, 0.0)  
+    conn.close()  
+    return {"balance": row[0], "turnover": row[1], "wins": row[2], "referrer_id": row[3], "ref_count": row[4], "bonus_balance": row[5], "required_turnover": row[6]}  
+  
+def update_balance(user_id, amount):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (amount, user_id))  
+    conn.commit(); conn.close()  
+  
+def set_balance(user_id, amount):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE users SET balance = ? WHERE user_id = ?", (amount, user_id))  
+    conn.commit(); conn.close()  
+  
+def update_turnover(user_id, amount):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("UPDATE users SET turnover = turnover + ? WHERE user_id = ?", (amount, user_id))  
+    cursor.execute("SELECT bonus_balance, required_turnover FROM users WHERE user_id = ?", (user_id,))  
+    bonus, required = cursor.fetchone()  
+    if required > 0:  
+        new_required = max(0, required - amount)  
+        if new_required <= 0:  
+            cursor.execute("UPDATE users SET bonus_balance = 0, required_turnover = 0, balance = balance + ? WHERE user_id = ?", (bonus, user_id))  
+        else:  
+            cursor.execute("UPDATE users SET required_turnover = ? WHERE user_id = ?", (new_required, user_id))  
+    conn.commit(); conn.close()  
+  
+def register_referral(user_id, referrer_id):  
+    if user_id == referrer_id: return False  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,))  
+    if not cursor.fetchone():  
+        cursor.execute("INSERT INTO users (user_id, referrer_id, bonus_balance, required_turnover) VALUES (?, ?, 3.0, 50.0)", (user_id, referrer_id))  
+        cursor.execute("UPDATE users SET ref_count = ref_count + 1 WHERE user_id = ?", (referrer_id,))  
+        conn.commit(); conn.close()  
+        return True  
+    conn.close(); return False  
+  
+def use_promocode_db(user_id, code):  
+    code = re.sub(r'[^a-zA-Zа-яА-Я0-9 ]', '', code.strip())[:50]  
+    if not code: return "not_found"  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT reward, max_uses, current_uses FROM promocodes WHERE LOWER(code) = LOWER(?)", (code,))  
+    promo = cursor.fetchone()  
+    if not promo: conn.close(); return "not_found"  
+    reward, max_uses, current_uses = promo  
+    if current_uses >= max_uses: conn.close(); return "expired"  
+    try:  
+        cursor.execute("INSERT INTO user_promocodes (user_id, code) VALUES (?, ?)", (user_id, code.lower()))  
+        if code.lower() == "чикенбургер":  
+            cursor.execute("UPDATE users SET bonus_balance = bonus_balance + 5.0, required_turnover = required_turnover + 50.0 WHERE user_id = ?", (user_id,))  
+        else:  
+            cursor.execute("UPDATE users SET balance = balance + ? WHERE user_id = ?", (reward, user_id))  
+        cursor.execute("UPDATE promocodes SET current_uses = current_uses + 1 WHERE LOWER(code) = LOWER(?)", (code,))  
+        conn.commit(); result = reward  
+    except sqlite3.IntegrityError:  
+        result = "already_used"  
+    finally:  
+        conn.close()  
+    return result  
+  
+def add_promocode_db(code, reward, max_uses=999999):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    try:  
+        cursor.execute("INSERT INTO promocodes (code, reward, max_uses) VALUES (?, ?, ?)", (code, reward, max_uses))  
+        conn.commit(); ok = True  
+    except sqlite3.IntegrityError:  
+        ok = False  
+    conn.close(); return ok  
+  
+def get_all_users():  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT user_id FROM users")  
+    users = [row[0] for row in cursor.fetchall()]  
+    conn.close(); return users  
+  
+def get_stats():  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("SELECT COUNT(*), SUM(balance), SUM(turnover) FROM users")  
+    count, total_balance, total_turnover = cursor.fetchone()  
+    conn.close()  
+    return {"count": count or 0, "total_balance": total_balance or 0, "total_turnover": total_turnover or 0}  
+  
+def save_crypto_payment(invoice_id, user_id, amount, currency):  
+    conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+    cursor.execute("INSERT INTO crypto_payments (invoice_id, user_id, amount, currency) VALUES (?, ?, ?, ?)", (invoice_id, user_id, amount, currency))  
+    conn.commit(); conn.close()  
+  
+def check_flood(user_id):  
+    now = time.time()  
+    if user_id in LAST_ACTION:  
+        if now - LAST_ACTION[user_id] < 0.5: return False  
+    LAST_ACTION[user_id] = now; return True  
+  
+def is_admin(user_id):  
+    return user_id == ADMIN_ID  
+  
+# --- CRYPTO BOT API ---  
+async def create_crypto_invoice(amount, currency="USDT"):  
+    headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}  
+    data = {"asset": currency, "amount": str(amount), "description": f"Пополнение на {amount} {currency}", "allow_anonymous": False, "expires_in": 1800}  
+    async with aiohttp.ClientSession() as session:  
+        async with session.post(f"{CRYPTO_BOT_API}/createInvoice", json=data, headers=headers) as resp:  
+            if resp.status == 200:  
+                result = await resp.json()  
+                if result.get("ok"): return result["result"]  
+            return None  
+  
+async def check_crypto_invoice(invoice_id):  
+    headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}  
+    async with aiohttp.ClientSession() as session:  
+        async with session.get(f"{CRYPTO_BOT_API}/getInvoices?invoice_ids={invoice_id}", headers=headers) as resp:  
+            if resp.status == 200:  
+                result = await resp.json()  
+                if result.get("ok") and result["result"]["items"]: return result["result"]["items"][0]  
+            return None  
+  
+async def send_crypto_to_user(user_id, amount, currency="USDT"):  
+    headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}  
+    data = {"asset": currency, "amount": str(amount), "user_id": str(user_id), "comment": f"Вывод {amount} {currency}"}  
+    async with aiohttp.ClientSession() as session:  
+        async with session.post(f"{CRYPTO_BOT_API}/transfer", json=data, headers=headers) as resp:  
+            if resp.status == 200:  
+                result = await resp.json()  
+                return result.get("ok", False)  
+            return False  
+  
+async def check_pending_payments():  
+    while True:  
+        try:  
+            for invoice_id in list(CRYPTO_INVOICES.keys()):  
+                invoice_data = CRYPTO_INVOICES[invoice_id]  
+                info = await check_crypto_invoice(invoice_id)  
+                if info and info["status"] == "paid":  
+                    update_balance(invoice_data["user_id"], invoice_data["amount"])  
+                    try: await bot.send_message(invoice_data["user_id"], f"✅ Депозит {invoice_data['amount']} USDT зачислен!")  
+                    except: pass  
+                    try: await bot.send_message(ADMIN_ID, f"✅ Автодепозит #{invoice_id}\nПользователь: {invoice_data['user_id']}\nСумма: {invoice_data['amount']} USDT")  
+                    except: pass  
+                    del CRYPTO_INVOICES[invoice_id]  
+        except Exception as e:  
+            logging.error(f"Ошибка проверки платежей: {e}")  
+        await asyncio.sleep(30)  
+  
+init_db()  
+  
+# --- СОСТОЯНИЯ ---  
+class GameStates(StatesGroup):  
+    waiting_for_promo = State()  
+    waiting_for_deposit_amount = State()  
+    waiting_for_sbp_amount = State()  
+    waiting_for_withdraw_amount = State()  
+    waiting_for_bet = State()  
+    admin_add_balance_user = State()  
+    admin_add_balance_amount = State()  
+    admin_promo_code = State()  
+    admin_promo_reward = State()  
+    admin_promo_uses = State()  
+    admin_rate = State()  
+    admin_broadcast = State()  
+    admin_jackpot = State()  
+  
+class AdminStates(StatesGroup):  
+    waiting_for_card_details = State()  
+  
+bot = Bot(token=TELEGRAM_TOKEN)  
+dp = Dispatcher(storage=MemoryStorage())  
+  
+# --- КЛАВИАТУРЫ ---  
+def main_menu():  
+    jackpot_pool = get_jackpot()  
+    return InlineKeyboardMarkup(inline_keyboard=[  
+        [InlineKeyboardButton(text=f"🔥 JACKPOT: {jackpot_pool:.2f} USDT 🔥", callback_data="view_jackpot")],  
+        [InlineKeyboardButton(text="🎲 Кости (x2)", callback_data="bet_dice"), InlineKeyboardButton(text="🎯 Дартс (до x5)", callback_data="bet_darts")],  
+        [InlineKeyboardButton(text="🏀 Баскетбол", callback_data="bet_basket"), InlineKeyboardButton(text="⚽ Футбол (x1.5)", callback_data="bet_football")],  
+        [InlineKeyboardButton(text="🎰 Слоты (x20)", callback_data="bet_slots"), InlineKeyboardButton(text="🎳 Боулинг (до x3.5)", callback_data="bet_bowling")],  
+        [InlineKeyboardButton(text="🎡 Колесо Фортуны (1 USDT)", callback_data="spin_wheel")],  
+        [InlineKeyboardButton(text="💰 Профиль / Кабинет", callback_data="cabinet")],  
+        [InlineKeyboardButton(text="💎 Пополнить Crypto", callback_data="deposit_crypto"), InlineKeyboardButton(text="🏦 Пополнить СБП", callback_data="deposit_sbp")],  
+        [InlineKeyboardButton(text="💸 Вывести USDT", callback_data="withdraw_crypto")]  
+    ])  
+  
+def cabinet_keyboard(user_id):  
+    kb = [[InlineKeyboardButton(text="🎫 Ввести промокод", callback_data="enter_promo")]]  
+    if is_admin(user_id):  
+        kb.append([InlineKeyboardButton(text="🔧 Админ-панель", callback_data="admin_panel")])  
+    kb.append([InlineKeyboardButton(text="❌ Назад в меню", callback_data="cancel_bet")])  
+    return InlineKeyboardMarkup(inline_keyboard=kb)  
+  
+def admin_panel_keyboard():  
+    return InlineKeyboardMarkup(inline_keyboard=[  
+        [InlineKeyboardButton(text="💰 Начислить USDT", callback_data="admin_add_balance")],  
+        [InlineKeyboardButton(text="📊 Статистика", callback_data="admin_stats")],  
+        [InlineKeyboardButton(text="🎫 Создать промокод", callback_data="admin_create_promo")],  
+        [InlineKeyboardButton(text="💱 Изменить курс USDT", callback_data="admin_change_rate")],  
+        [InlineKeyboardButton(text="🔥 Изменить джекпот", callback_data="admin_set_jackpot")],  
+        [InlineKeyboardButton(text="✉️ Рассылка", callback_data="admin_broadcast")],  
+        [InlineKeyboardButton(text="❌ Назад", callback_data="cabinet")]  
+    ])  
+  
+def cancel_keyboard():  
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_bet")]])  
+  
+def admin_deposit_stage1(req_id):  
+    return InlineKeyboardMarkup(inline_keyboard=[  
+        [InlineKeyboardButton(text="📥 Отправить карту юзеру", callback_data=f"dep_sendcard_{req_id}")],  
+        [InlineKeyboardButton(text="❌ Отклонить заявку", callback_data=f"dep_decline_{req_id}")]  
+    ])  
+  
+def admin_deposit_stage2(req_id):  
+    return InlineKeyboardMarkup(inline_keyboard=[  
+        [InlineKeyboardButton(text="✅ Деньги пришли (Зачислить)", callback_data=f"dep_approve_{req_id}")],  
+        [InlineKeyboardButton(text="❌ Не пришли (Отклонить)", callback_data=f"dep_decline_{req_id}")]  
+    ])  
+  
+def admin_withdraw_choice(req_id):  
+    return InlineKeyboardMarkup(inline_keyboard=[  
+        [InlineKeyboardButton(text="✅ Выплатить", callback_data=f"wd_approve_{req_id}")],  
+        [InlineKeyboardButton(text="❌ Отклонить", callback_data=f"wd_decline_{req_id}")]  
+    ])  
+  
+# --- ХЭНДЛЕРЫ ---  
+@dp.message(Command("start"))  
+async def cmd_start(message: Message, state: FSMContext):  
+    await state.clear()  
+    user_id = message.from_user.id  
+    args = message.text.split()  
+    if len(args) > 1 and args[1].isdigit():  
+        referrer_id = int(args[1])  
+        if referrer_id != user_id: register_referral(user_id, referrer_id)  
+    get_user(user_id)  
+    await message.answer("🎰 **TG Casino**\n\nЗдесь твои деньги не сгорят, а прожарятся. 🔥\n\n💎 Crypto Bot — мгновенное пополнение\n🏦 СБП — пополнение через админа\n\nВыбирай игру:", reply_markup=main_menu(), parse_mode="Markdown")  
+  
+@dp.callback_query(F.data == "cabinet")  
+async def process_cabinet(callback: CallbackQuery):  
+    user_data = get_user(callback.from_user.id)  
+    bot_info = await bot.get_me()  
+    text = f"👤 **Профиль:**\n\n💵 Баланс: `{user_data['balance']:.2f} USDT`\n🎁 Бонус: `{user_data['bonus_balance']:.2f} USDT`\n🔄 Вейджер: `{user_data['required_turnover']:.2f} USDT`\n🎯 Побед: `{user_data['wins']}`\n\n🔗 Реф. ссылка: `t.me/{bot_info.username}?start={callback.from_user.id}`"  
+    await callback.message.edit_text(text, reply_markup=cabinet_keyboard(callback.from_user.id), parse_mode="Markdown")  
+    await callback.answer()  
+  
+# --- АДМИН-ПАНЕЛЬ ---  
+@dp.callback_query(F.data == "admin_panel")  
+async def process_admin_panel(callback: CallbackQuery):  
+    if not is_admin(callback.from_user.id):  
+        await callback.answer("❌ Нет доступа!", show_alert=True)  
+        return  
+    await callback.message.edit_text("🔧 **Админ-панель**\n\nВыберите действие:", reply_markup=admin_panel_keyboard(), parse_mode="Markdown")  
+    await callback.answer()  
+  
+@dp.callback_query(F.data == "admin_add_balance")  
+async def admin_add_balance_start(callback: CallbackQuery, state: FSMContext):  
+    if not is_admin(callback.from_user.id): return  
+    await state.set_state(GameStates.admin_add_balance_user)  
+    await callback.message.edit_text("💰 **Начислить USDT**\n\nВведите ID пользователя:", reply_markup=cancel_keyboard())  
+    await callback.answer()  
+  
+@dp.message(GameStates.admin_add_balance_user)  
+async def admin_add_balance_user(message: Message, state: FSMContext):  
+    try:  
+        uid = int(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    await state.update_data(admin_uid=uid)  
+    await state.set_state(GameStates.admin_add_balance_amount)  
+    await message.answer(f"Пользователь: {uid}\nВведите сумму в USDT:")  
+  
+@dp.message(GameStates.admin_add_balance_amount)  
+async def admin_add_balance_amount(message: Message, state: FSMContext):  
+    try:  
+        amt = float(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    data = await state.get_data()  
+    uid = data.get("admin_uid")  
+    update_balance(uid, amt)  
+    await message.answer(f"✅ Пользователю {uid} начислено {amt} USDT!", reply_markup=admin_panel_keyboard())  
+    try: await bot.send_message(uid, f"💰 Админ начислил вам {amt} USDT!")  
+    except: pass  
+    await state.clear()  
+  
+@dp.callback_query(F.data == "admin_stats")  
+async def admin_stats(callback: CallbackQuery):  
+    if not is_admin(callback.from_user.id): return  
+    stats = get_stats()  
+    jackpot = get_jackpot()  
+    rate = get_usdt_rate()  
+    text = f"📊 **Статистика бота**\n\n👥 Игроков: {stats['count']}\n💰 Общий баланс: {stats['total_balance']:.2f} USDT\n🔄 Оборот: {stats['total_turnover']:.2f} USDT\n🔥 Джекпот: {jackpot:.2f} USDT\n💱 Курс: 1 USDT = {rate:.0f} руб."  
+    await callback.message.edit_text(text, reply_markup=admin_panel_keyboard(), parse_mode="Markdown")  
+    await callback.answer()  
+  
+@dp.callback_query(F.data == "admin_create_promo")  
+async def admin_create_promo_start(callback: CallbackQuery, state: FSMContext):  
+    if not is_admin(callback.from_user.id): return  
+    await state.set_state(GameStates.admin_promo_code)  
+    await callback.message.edit_text("🎫 **Создать промокод**\n\nВведите код (слово):", reply_markup=cancel_keyboard())  
+    await callback.answer()  
+  
+@dp.message(GameStates.admin_promo_code)  
+async def admin_promo_code(message: Message, state: FSMContext):  
+    code = message.text.strip()[:50]  
+    await state.update_data(promo_code=code)  
+    await state.set_state(GameStates.admin_promo_reward)  
+    await message.answer(f"Код: `{code}`\nВведите награду в USDT:")  
+  
+@dp.message(GameStates.admin_promo_reward)  
+async def admin_promo_reward(message: Message, state: FSMContext):  
+    try:  
+        reward = float(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    await state.update_data(promo_reward=reward)  
+    await state.set_state(GameStates.admin_promo_uses)  
+    await message.answer(f"Награда: {reward} USDT\nВведите макс. использований (0 = безлимит):")  
+  
+@dp.message(GameStates.admin_promo_uses)  
+async def admin_promo_uses(message: Message, state: FSMContext):  
+    try:  
+        uses = int(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    data = await state.get_data()  
+    code = data.get("promo_code")  
+    reward = data.get("promo_reward")  
+    max_uses = uses if uses > 0 else 999999  
+    ok = add_promocode_db(code, reward, max_uses)  
+    if ok:  
+        await message.answer(f"✅ Промокод `{code}` создан!\nНаграда: {reward} USDT\nИспользований: {max_uses}", reply_markup=admin_panel_keyboard(), parse_mode="Markdown")  
+    else:  
+        await message.answer("❌ Такой код уже существует!", reply_markup=admin_panel_keyboard())  
+    await state.clear()  
+  
+@dp.callback_query(F.data == "admin_change_rate")  
+async def admin_change_rate_start(callback: CallbackQuery, state: FSMContext):  
+    if not is_admin(callback.from_user.id): return  
+    await state.set_state(GameStates.admin_rate)  
+    await callback.message.edit_text(f"💱 **Курс USDT**\n\nТекущий: 1 USDT = {get_usdt_rate():.0f} руб.\n\nВведите новый курс:", reply_markup=cancel_keyboard())  
+    await callback.answer()  
+  
+@dp.message(GameStates.admin_rate)  
+async def admin_rate(message: Message, state: FSMContext):  
+    try:  
+        rate = float(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    set_usdt_rate(rate)  
+    await message.answer(f"✅ Курс обновлён: 1 USDT = {rate:.0f} руб.", reply_markup=admin_panel_keyboard())  
+    await state.clear()  
+  
+@dp.callback_query(F.data == "admin_set_jackpot")  
+async def admin_set_jackpot_start(callback: CallbackQuery, state: FSMContext):  
+    if not is_admin(callback.from_user.id): return  
+    await state.set_state(GameStates.admin_jackpot)  
+    await callback.message.edit_text(f"🔥 **Джекпот**\n\nТекущий: {get_jackpot():.2f} USDT\n\nВведите новое значение:", reply_markup=cancel_keyboard())  
+    await callback.answer()  
+  
+@dp.message(GameStates.admin_jackpot)  
+async def admin_jackpot(message: Message, state: FSMContext):  
+    try:  
+        value = float(message.text.strip())  
+    except ValueError:  
+        await message.answer("❌ Введите число!"); return  
+    set_jackpot(value)  
+    await message.answer(f"✅ Джекпот установлен: {value:.2f} USDT", reply_markup=admin_panel_keyboard())  
+    await state.clear()  
+  
+@dp.callback_query(F.data == "admin_broadcast")  
+async def admin_broadcast_start(callback: CallbackQuery, state: FSMContext):  
+    if not is_admin(callback.from_user.id): return  
+    await state.set_state(GameStates.admin_broadcast)  
+    await callback.message.edit_text("✉️ **Рассылка**\n\nВведите сообщение для всех игроков:", reply_markup=cancel_keyboard())  
+    await callback.answer()  
+  
+@dp.message(GameStates.admin_broadcast)  
+async def admin_broadcast(message: Message, state: FSMContext):  
+    text = message.text  
+    users = get_all_users()  
+    sent = 0  
+    for uid in users:  
+        try:  
+            await bot.send_message(uid, f"📢 **Рассылка**\n\n{text}", parse_mode="Markdown")  
+            sent += 1  
+        except:  
+            pass  
+        await asyncio.sleep(0.05)  
+    await message.answer(f"✅ Рассылка отправлена!\nДоставлено: {sent}/{len(users)}", reply_markup=admin_panel_keyboard())  
+    await state.clear()  
+  
+# --- ПРОМОКОДЫ ---  
+@dp.callback_query(F.data == "enter_promo")  
+async def process_enter_promo(callback: CallbackQuery, state: FSMContext):  
+    await state.set_state(GameStates.waiting_for_promo)  
+    await callback.message.edit_text("🎫 Введите промокод.\n\n🔥 `Чикенбургер` — 5 USDT", reply_markup=cancel_keyboard(), parse_mode="Markdown")  
+    await callback.answer()  
+  
+@dp.message(GameStates.waiting_for_promo)  
+async def promo_entered_handler(message: Message, state: FSMContext):  
+    if not check_flood(message.from_user.id):  
+        await message.answer("⏳ Слишком быстро!", reply_markup=main_menu()); await state.clear(); return  
+    code_text = message.text.strip()  
+    result = use_promocode_db(message.from_user.id, code_text)  
+    if result == "not_found": await message.answer("❌ Не найден!", reply_markup=main_menu())  
+    elif result == "expired": await message.answer("❌ Закончился!", reply_markup=main_menu())  
+    elif result == "already_used": await message.answer("❌ Уже использован!", reply_markup=main_menu())  
+    else: await message.answer(f"✅ +{result} USDT!", reply_markup=main_menu())  
+    await state.clear()  
+  
+# --- ИГРЫ ---  
+@dp.callback_query(F.data.in_(["bet_dice", "bet_darts", "bet_basket", "bet_football", "bet_slots", "bet_bowling"]))  
+async def process_bet_game(callback: CallbackQuery, state: FSMContext):  
+    games = {"bet_dice": "🎲 Кости (x2)", "bet_darts": "🎯 Дартс (до x5)", "bet_basket": "🏀 Баскетбол (x1.8)", "bet_football": "⚽ Футбол (x1.5)", "bet_slots": "🎰 Слоты (x20)", "bet_bowling": "🎳 Боулинг (до x3.5)"}  
+    game_key = callback.data.replace("bet_", "")  
+    await state.set_state(GameStates.waiting_for_bet)  
+    await state.update_data(game=game_key)  
+    await callback.message.edit_text(f"{games[callback.data]}\n\nВведите ставку в USDT.\nМин: 0.1 USDT", reply_markup=cancel_keyboard(), parse_mode="Markdown")  
+    await callback.answer()  
+  
+@dp.callback_query(F.data == "spin_wheel")  
+async def process_spin_wheel(callback: CallbackQuery):  
+    if not check_flood(callback.from_user.id): await callback.answer("⏳ Слишком быстро!", show_alert=True); return  
+    user_data = get_user(callback.from_user.id)  
+    if user_data['balance'] < 1.0: await callback.answer("❌ Недостаточно USDT!", show_alert=True); return  
+    update_balance(callback.from_user.id, -1.0)  
+    update_turnover(callback.from_user.id, 1.0)  
+    prize = random.choice([0, 0.5, 1, 2, 5, 10])  
+    if prize > 0: update_balance(callback.from_user.id, prize)  
+    await callback.message.edit_text(f"🎡 Ставка: 1 USDT\nВыигрыш: **{prize} USDT** {'🎉' if prize > 0 else '😢'}", reply_markup=main_menu(), parse_mode="Markdown")  
+    update_jackpot(0.1)  
+    await callback.answer()  
+  
+@dp.message(GameStates.waiting_for_bet)  
+async def process_bet_amount(message: Message, state: FSMContext):  
+    if not check_flood(message.from_user.id): await message.answer("⏳ Слишком быстро!", reply_markup=main_menu()); await state.clear(); return  
+    try: bet = float(message.text.strip())  
+    except ValueError: await message.answer("❌ Введите число!", reply_markup=cancel_keyboard()); return  
+    if bet <= 0: await message.answer("❌ Сумма должна быть положительной!", reply_markup=cancel_keyboard()); return  
+    if bet < 0.1: await message.answer("❌ Минимум: 0.1 USDT", reply_markup=cancel_keyboard()); return  
+    if bet > 10000: await message.answer("❌ Максимум: 10 000 USDT", reply_markup=cancel_keyboard()); return  
+    user_data = get_user(message.from_user.id)  
+    if user_data['balance'] < bet: await message.answer("❌ Недостаточно USDT!", reply_markup=main_menu()); await state.clear(); return  
+    data = await state.get_data(); game = data.get("game")  
+    update_balance(message.from_user.id, -bet); update_turnover(message.from_user.id, bet)  
+    multipliers = {"dice": 2, "darts": random.choice([0,1,2,3,4,5]), "basket": 1.8, "football": 1.5, "slots": 20, "bowling": round(random.uniform(0,3.5),1)}  
+    chances = {"dice": 0.5, "darts": 1, "basket": 0.4, "football": 0.5, "slots": 0.05, "bowling": 1}  
+    multiplier = multipliers.get(game, 1)  
+    win = random.random() < chances.get(game, 0.5) if chances.get(game) < 1 else multiplier > 0  
+    if win:  
+        win_amount = bet * multiplier; update_balance(message.from_user.id, win_amount)  
+        conn = sqlite3.connect("casino.db"); cursor = conn.cursor()  
+        cursor.execute("UPDATE users SET wins = wins + 1 WHERE user_id = ?", (message.from_user.id,)); conn.commit(); conn.close()  
+        names = {"dice":"🎲 Кости","darts":"🎯 Дартс","basket":"🏀 Баскетбол","football":"⚽ Футбол","slots":"🎰 Слоты","bowling":"🎳 Боулинг"}  
+        await message.answer(f"{names.get(game,'Игра')}\n\nСтавка: {bet:.2f} USDT\nМножитель: x{multiplier}\nВыигрыш: **{win_amount:.2f} USDT** 🎉", reply_markup=main_menu(), parse_mode="Markdown")  
+    else:  
+        await message.answer(f"Ставка: {bet:.2f} USDT\nПроигрыш! 😢", reply_markup=main_menu())  
+    update_jackpot(bet * 0.05); await state.clear()  
+  
+@dp.callback_query(F.data == "view_jackpot")  
+async def process_view_jackpot(callback: CallbackQuery):  
+    await callback.answer(f"🔥 Джекпот: {get_jackpot():.2f} USDT", show_alert=True)  
+  
+# --- CRYPTO ДЕПОЗИТ ---  
+@dp.callback_query(F.data == "deposit_crypto")  
+async def process_deposit_crypto(callback: CallbackQuery, state: FSMContext):  
+    await state.set_state(GameStates.waiting_for_deposit_amount)  
+    await callback.message.edit_text("💎 **Crypto Bot**\n\nВведите сумму в USDT.\nМин: 1 USDT", reply_markup=c  
